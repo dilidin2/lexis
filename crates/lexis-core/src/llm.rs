@@ -111,11 +111,14 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 /// Port of `LLMClient` (`src/llm/client.ts:59`). `Clone` is cheap (the TS
 /// original shares one instance by reference; the app clones it into the
 /// components that need it).
+use crate::peerbus::PeerBus;
+
 #[derive(Clone)]
 pub struct LlmClient {
     config: LlmConfig,
     logger: Logger,
     max_retries: u32,
+    bus: Option<PeerBus>,
 }
 
 impl LlmClient {
@@ -124,7 +127,14 @@ impl LlmClient {
             config,
             logger,
             max_retries: 1,
+            bus: None,
         }
+    }
+
+    /// Attach the peerbus so inference coordinates with the other bots.
+    pub fn with_bus(mut self, bus: PeerBus) -> Self {
+        self.bus = Some(bus);
+        self
     }
 
     /// Port of `chatCompletion` (`src/llm/client.ts:67`). Returns the trimmed
@@ -135,6 +145,9 @@ impl LlmClient {
     /// throwing `response.json()`) on the FINAL attempt falls through to the
     /// post-loop "giving up" log, exactly like the original.
     pub async fn chat_completion(&self, messages: &[ChatMessage]) -> Option<String> {
+        if let Some(bus) = &self.bus {
+            let _guard = bus.enter(Duration::from_secs(5)).await;
+        }
         let request = json!({
             "model": self.config.model,
             "messages": messages,
@@ -278,6 +291,9 @@ impl LlmClient {
         temperature: f64,
         max_tokens: f64,
     ) -> Option<(Option<String>, Option<Vec<ToolCall>>)> {
+        if let Some(bus) = &self.bus {
+            let _guard = bus.enter(Duration::from_secs(5)).await;
+        }
         let request = json!({
             "model": self.config.model,
             "messages": messages,

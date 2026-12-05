@@ -67,12 +67,15 @@ pub struct Config {
     pub twitch: TwitchConfig,
     pub llm: LlmConfig,
     pub bot: BotConfig,
+    #[serde(default)]
+    pub peerbus: crate::peerbus::PeerBusConfig,
 }
 
 impl Default for Config {
     /// All built-in defaults (equivalent to merging an empty file with no env).
     fn default() -> Self {
         Config {
+            peerbus: crate::peerbus::PeerBusConfig::default(),
             twitch: TwitchConfig {
                 channel_user_id: String::new(),
             },

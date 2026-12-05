@@ -18,6 +18,7 @@ pub mod logger;
 pub mod memory_long_term;
 pub mod memory_short_term;
 pub mod paths;
+pub mod peerbus;
 pub mod prompts;
 pub mod rate_limiter;
 pub mod response;

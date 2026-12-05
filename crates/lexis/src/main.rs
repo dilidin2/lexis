@@ -126,7 +126,13 @@ async fn main() {
 
     // Initialize components.
     let logger = Logger::new();
-    let llm = LlmClient::new(config.llm.clone(), logger.clone());
+    let llm = LlmClient::new(config.llm.clone(), logger.clone()).with_bus(
+        lexis_core::peerbus::PeerBus::start(
+            &config.peerbus,
+            "lexis",
+            env!("CARGO_PKG_VERSION"),
+        ),
+    );
     let short_term_memory = Arc::new(tokio::sync::Mutex::new(ShortTermMemory::new(
         &config.bot,
         &logger,
