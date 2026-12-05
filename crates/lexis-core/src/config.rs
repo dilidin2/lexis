@@ -240,9 +240,46 @@ fn merge(file: &Value, env: &EnvOverrides) -> Value {
     json!({ "twitch": twitch, "llm": llm, "bot": bot })
 }
 
+/// Written once on first run so the config file exists and is editable.
+const DEFAULT_CONFIG: &str = r#"{
+  "llm": {
+    "baseUrl": "http://127.0.0.1:8080",
+    "apiKey": "dummy",
+    "model": "gemma",
+    "temperature": 0.7,
+    "maxTokens": 5000,
+    "timeout": 30000
+  },
+  "bot": {
+    "commandPrefix": "!bot",
+    "maxResponseLength": 500,
+    "rateLimitMs": 2000,
+    "userCooldownMs": 15000,
+    "maxRequestsPerWindow": 6,
+    "windowMs": 60000,
+    "shortTermMemorySize": 20,
+    "longTermMemoryInterval": 10,
+    "systemPromptFile": "friendly",
+    "autonomy": { "enabled": false, "intervalMs": 120000, "cooldownMs": 300000 }
+  }
+}
+"#;
+
+fn ensure_default_config() {
+    let path = paths::config_path();
+    if path.exists() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, DEFAULT_CONFIG);
+}
+
 /// Read + parse `config.json`, or `{}` on any error (matching the original, which
 /// logs `[ERROR] Failed to load config.json: ...` and falls back to defaults).
 fn load_config_file() -> Value {
+    ensure_default_config();
     let path = paths::config_path();
     match std::fs::read_to_string(&path) {
         Ok(content) => match serde_json::from_str::<Value>(&content) {
