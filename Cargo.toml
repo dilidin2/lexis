@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+# preserve_order: keep JSON object key insertion order so outgoing request
+# bodies match the TS bot's `JSON.stringify` key order byte for byte.
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.24", features = ["connect", "rustls-tls-native-roots"] }
+futures-util = "0.3"
+regex = "1"
+lexis-core = { path = "crates/lexis-core" }
+
+[profile.release]
+lto = "thin"

@@ -1,0 +1,17 @@
+[package]
+name = "lexis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lexis — LLM Twitch chat bot (headless binary)"
+
+# The executable is named `lexis`: it wires the core app and runs the bot
+# headless, mirroring `node dist/index.js [--bot]`.
+[[bin]]
+name = "lexis"
+path = "src/main.rs"
+
+[dependencies]
+lexis-core = { workspace = true }
+twitch-auth = { path = "../../../twitch-auth" }
+tokio = { workspace = true }
