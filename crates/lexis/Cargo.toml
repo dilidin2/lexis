@@ -13,5 +13,5 @@ path = "src/main.rs"
 
 [dependencies]
 lexis-core = { workspace = true }
-twitch-auth = { path = "../../../twitch-auth" }
+twitch-auth = { git = "https://github.com/dilidin2/twitch-auth", branch = "main" }
 tokio = { workspace = true }
