@@ -92,18 +92,7 @@ async fn main() {
     println!("╚══════════════════════════════════════════════════════════╝\n");
 
     // Parse CLI arguments (TS: `process.argv.slice(2).includes('--bot')`).
-    let bot_mode_requested = std::env::args().any(|a| a == "--bot");
-    // The bot account is optional: fleets without one run lexis as the
-    // broadcaster. With --bot, use the bot account only when its token is
-    // already in the shared store; otherwise fall back to broadcaster
-    // instead of starting a device flow that may never be completed.
-    let bot_mode = bot_mode_requested
-        && twitch_auth::store::load(twitch_auth::Account::Bot).is_some();
-    if bot_mode_requested && !bot_mode {
-        println!(
-            "[INFO] --bot requested but no bot token in the store; using broadcaster account"
-        );
-    }
+    let bot_mode = std::env::args().any(|a| a == "--bot");
     println!(
         "[INFO] Bot mode: {}",
         if bot_mode {
