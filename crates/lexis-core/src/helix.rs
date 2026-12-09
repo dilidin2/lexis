@@ -11,8 +11,14 @@
 //! caller waiting on the mutex sees the already-refreshed tokens and skips
 //! the refresh. Observable behavior is equivalent (exactly one refresh per
 //! expiry); the two accounts' refreshes would be serialized instead of
-//! concurrent, which never happens in practice (only the bot account is ever
+//! concurrent, which never happens in practice (only the chat account is ever
 //! refreshed by this app).
+//!
+//! The "chat account" is the account whose token signs chat sends and
+//! EventSub subscriptions: the bot account when lexis runs with `--bot`,
+//! the broadcaster otherwise. 401 recovery must refresh THAT account, never
+//! the other one: refreshing the wrong account would swap the in-memory
+//! identity mid-run (messages suddenly sent as the other account).
 
 use serde_json::{json, Value};
 
@@ -26,16 +32,30 @@ const EVENTSUB_SUBSCRIPTIONS_URL: &str = "https://api.twitch.tv/helix/eventsub/s
 pub struct HelixClient {
     broadcaster_tokens: TokenData,
     bot_tokens: TokenData,
+    /// Account whose token signs chat sends and EventSub subscriptions:
+    /// `Bot` in `--bot` mode, `Broadcaster` otherwise.
+    chat_account: AccountType,
 }
 
 impl HelixClient {
     /// JS constructor (`src/twitch/helix.ts:27`): `botTokens ?? broadcasterTokens`.
     pub fn new(broadcaster_tokens: TokenData, bot_tokens: Option<TokenData>) -> Self {
+        let chat_account = if bot_tokens.is_some() {
+            AccountType::Bot
+        } else {
+            AccountType::Broadcaster
+        };
         let bot_tokens = bot_tokens.unwrap_or_else(|| broadcaster_tokens.clone());
         Self {
             broadcaster_tokens,
             bot_tokens,
+            chat_account,
         }
+    }
+
+    /// The account that signs chat sends and EventSub subscriptions.
+    pub fn chat_account(&self) -> AccountType {
+        self.chat_account
     }
 
     /// JS `getBotUserId()` (`src/twitch/helix.ts:227`).
@@ -112,8 +132,9 @@ impl HelixClient {
             }
         };
 
+        let account = self.chat_account;
         for attempt in 1..=2 {
-            let token = match self.get_valid_token(AccountType::Bot).await {
+            let token = match self.get_valid_token(account).await {
                 Some(t) => t,
                 None => return false,
             };
@@ -152,7 +173,7 @@ impl HelixClient {
                 eprintln!(
                     "[WARN] Helix send message returned 401, refreshing token and retrying..."
                 );
-                if let Err(error) = self.refresh_account(AccountType::Bot).await {
+                if let Err(error) = self.refresh_account(account).await {
                     eprintln!("[ERROR] Token refresh after 401 failed: {error}");
                     return false;
                 }
@@ -203,8 +224,9 @@ impl HelixClient {
             }
         };
 
+        let account = self.chat_account;
         for attempt in 1..=2 {
-            let token = match self.get_valid_token(AccountType::Bot).await {
+            let token = match self.get_valid_token(account).await {
                 Some(t) => t,
                 None => return false,
             };
@@ -247,7 +269,7 @@ impl HelixClient {
                 eprintln!(
                     "[WARN] EventSub subscription returned 401, refreshing token and retrying..."
                 );
-                if let Err(error) = self.refresh_account(AccountType::Bot).await {
+                if let Err(error) = self.refresh_account(account).await {
                     eprintln!("[ERROR] Token refresh after 401 failed: {error}");
                     return false;
                 }
