@@ -74,11 +74,17 @@ async fn shutdown(
     signal: &str,
     autonomy: &AutonomyManager,
     command_handler: &CommandHandler,
+    short_term: &tokio::sync::Mutex<ShortTermMemory>,
     websocket: &mut EventSubWebSocket,
 ) {
     println!("\n[INFO] Received {signal}, shutting down gracefully...");
     autonomy.stop();
     command_handler.flush().await;
+    // The rolling memory belongs to this session: empty it on shutdown so
+    // the next start begins clean instead of with the previous session's
+    // conversation.
+    short_term.lock().await.clear();
+    println!("[INFO] Short-term memory cleared");
     websocket.disconnect();
     std::process::exit(0);
 }
@@ -127,11 +133,7 @@ async fn main() {
     // Initialize components.
     let logger = Logger::new();
     let llm = LlmClient::new(config.llm.clone(), logger.clone()).with_bus(
-        lexis_core::peerbus::PeerBus::start(
-            &config.peerbus,
-            "lexis",
-            env!("CARGO_PKG_VERSION"),
-        ),
+        lexis_core::peerbus::PeerBus::start(&config.peerbus, "lexis", env!("CARGO_PKG_VERSION")),
     );
     let short_term_memory = Arc::new(tokio::sync::Mutex::new(ShortTermMemory::new(
         &config.bot,
@@ -200,10 +202,10 @@ async fn main() {
 
     tokio::select! {
         _ = sigint => {
-            shutdown("SIGINT", &autonomy, &command_handler, &mut websocket).await;
+            shutdown("SIGINT", &autonomy, &command_handler, &short_term_memory, &mut websocket).await;
         }
         _ = sigterm.recv() => {
-            shutdown("SIGTERM", &autonomy, &command_handler, &mut websocket).await;
+            shutdown("SIGTERM", &autonomy, &command_handler, &short_term_memory, &mut websocket).await;
         }
     }
 }

@@ -277,6 +277,17 @@ impl ShortTermMemory {
     pub fn flush(&self) {
         self.save();
     }
+
+    /// Clear the rolling memory and persist the empty state.
+    ///
+    /// The short-term memory belongs to a single session: on graceful
+    /// shutdown lexis empties it, so the next start begins clean instead of
+    /// waking up with the previous session's conversation. Counters and the
+    /// consolidation watermark reset with it (entry ids restart at 1).
+    pub fn clear(&mut self) {
+        self.reset_state();
+        self.save();
+    }
 }
 
 #[cfg(test)]
@@ -344,6 +355,35 @@ mod tests {
             since.iter().map(|e| e.id).collect::<Vec<_>>(),
             vec![3.0, 4.0, 5.0]
         );
+    }
+
+    #[test]
+    fn clear_empties_memory_and_persists_empty_file() {
+        // LEXIS_HOME points at a throwaway dir (same pattern as the
+        // command.rs tests), so the save() below never touches the real
+        // state dir.
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let dir = std::env::temp_dir().join("lexis-rust-test-home");
+            let _ = std::fs::create_dir_all(&dir);
+            std::env::set_var("LEXIS_HOME", dir);
+        });
+        let mut m = mem(vec![]);
+        m.add_entry("u1", "m1", "r1");
+        m.add_entry("u2", "m2", "r2");
+        assert_eq!(m.get_entries().len(), 2);
+
+        m.clear();
+
+        assert!(m.get_entries().is_empty());
+        assert_eq!(m.get_consolidation_counter(), 0.0);
+        assert_eq!(m.get_last_consolidated_id(), 0.0);
+        assert_eq!(m.get_last_entry_id(), 0.0);
+
+        // The empty state is on disk too: a fresh load finds nothing.
+        let on_disk = std::fs::read_to_string(paths::short_term_memory_path()).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
+        assert_eq!(data["entries"].as_array().unwrap().len(), 0);
     }
 
     #[test]

@@ -104,7 +104,11 @@ impl PeerBus {
     fn set_busy(&self, on: bool, detail: &str) {
         if let Ok(mut b) = self.inner.busy.lock() {
             b.on = on;
-            b.detail = if on { detail.to_string() } else { String::new() };
+            b.detail = if on {
+                detail.to_string()
+            } else {
+                String::new()
+            };
         }
     }
 
@@ -115,9 +119,7 @@ impl PeerBus {
             let _ = wait_peer_free(base, wait).await;
         }
         self.set_busy(true, "inferring");
-        Guard {
-            bus: self.clone(),
-        }
+        Guard { bus: self.clone() }
     }
 }
 
