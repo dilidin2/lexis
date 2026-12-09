@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "lexis"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "lexis-core",
  "tokio",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "lexis-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "futures-util",
