@@ -1443,8 +1443,8 @@ dependencies = [
 
 [[package]]
 name = "twitch-auth"
-version = "0.1.0"
-source = "git+https://github.com/dilidin2/twitch-auth?branch=main#a02eacdeaf6337866313b94f4433bf69f6699e0b"
+version = "0.1.1"
+source = "git+https://github.com/dilidin2/twitch-auth?branch=main#cfa8b34cc852eeef03cc99b24622a9a731e078b5"
 dependencies = [
  "anyhow",
  "reqwest",
