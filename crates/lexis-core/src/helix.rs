@@ -287,4 +287,80 @@ impl HelixClient {
 
         false
     }
+
+    /// Lists the chat account's EventSub subscriptions
+    /// (`GET /eventsub/subscriptions`). Returns the full response body, or
+    /// `None` on any failure (logged, not propagated: cleanup is best-effort).
+    pub async fn list_eventsub_subscriptions(&mut self) -> Option<Value> {
+        let client_id = match get_twitch_client_id() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[ERROR] Twitch client id not configured: {e}");
+                return None;
+            }
+        };
+        let token = self.get_valid_token(self.chat_account).await?;
+        let response = match reqwest::Client::new()
+            .get(EVENTSUB_SUBSCRIPTIONS_URL)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Client-Id", &client_id)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(error) => {
+                eprintln!("[ERROR] EventSub subscription list request failed: {error}");
+                return None;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            eprintln!("[ERROR] EventSub subscription list failed: HTTP {status} - {text}");
+            return None;
+        }
+        match response.json::<Value>().await {
+            Ok(v) => Some(v),
+            Err(error) => {
+                eprintln!("[ERROR] EventSub subscription list response is not JSON: {error}");
+                None
+            }
+        }
+    }
+
+    /// Deletes an EventSub subscription (`DELETE /eventsub/subscriptions?id=...`).
+    /// Returns true on success; failures are logged, not propagated.
+    pub async fn delete_eventsub_subscription(&mut self, id: &str) -> bool {
+        let client_id = match get_twitch_client_id() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[ERROR] Twitch client id not configured: {e}");
+                return false;
+            }
+        };
+        let token = match self.get_valid_token(self.chat_account).await {
+            Some(t) => t,
+            None => return false,
+        };
+        let url = format!("{EVENTSUB_SUBSCRIPTIONS_URL}?id={id}");
+        let response = match reqwest::Client::new()
+            .delete(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Client-Id", &client_id)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(error) => {
+                eprintln!("[ERROR] EventSub subscription delete request failed: {error}");
+                return false;
+            }
+        };
+        if !response.status().is_success() {
+            let text = response.text().await.unwrap_or_default();
+            eprintln!("[ERROR] EventSub subscription delete failed: {text}");
+            return false;
+        }
+        true
+    }
 }

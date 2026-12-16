@@ -46,6 +46,9 @@ enum WsAction {
     Keepalive,
     /// The server asked for a reconnect to a specific URL.
     Reconnect(String),
+    /// Subscription failed (e.g. HTTP 429 cap): drop the session and
+    /// reconnect to the default URL after backoff.
+    ReconnectNow,
 }
 
 /// Why the read loop ended.
@@ -134,6 +137,17 @@ async fn run_ws(
 ) {
     let mut reconnect_attempts: u64 = 0;
     let mut reconnect_url: Option<String> = None;
+
+    // Startup cleanup: stale subscriptions from a previous process count
+    // against Twitch's cap of 3 per type+condition and block new ones with
+    // HTTP 429 "maximum subscriptions with type and condition exceeded".
+    {
+        let bot_user_id = {
+            let h = helix.lock().await;
+            h.get_bot_user_id()
+        };
+        reap_stale_chat_subscriptions(&helix, &broadcaster_user_id, &bot_user_id).await;
+    }
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -261,6 +275,8 @@ where
                             Some(Instant::now() + Duration::from_millis(KEEPALIVE_TIMEOUT_MS));
                     }
                     WsAction::Reconnect(url) => return BreakReason::ReconnectRequested(url),
+                    // Subscription failed: drop the session, reconnect fresh.
+                    WsAction::ReconnectNow => return BreakReason::Closed,
                     WsAction::None => {}
                 }
             }
@@ -360,6 +376,12 @@ async fn handle_ws_message(
                 println!("[INFO] Subscribed to channel.chat.message");
             } else {
                 eprintln!("[ERROR] Failed to subscribe to channel.chat.message");
+                // A failure here (typically HTTP 429 "maximum subscriptions
+                // with type and condition exceeded") means stale disconnected
+                // subscriptions fill the cap. Reap them, then force a fresh
+                // connection so the retry starts from a clean session.
+                reap_stale_chat_subscriptions(helix, broadcaster_user_id, &bot_user_id).await;
+                return WsAction::ReconnectNow;
             }
             // TS: `this.isConnecting = false; this.resetKeepaliveTimeout();`
             WsAction::Keepalive
@@ -482,4 +504,161 @@ async fn handle_notification(
         message_text: message_text.to_string(),
         message_id: message_id.to_string(),
     });
+}
+
+/// A `websocket_disconnected` subscription younger than this is left alone:
+/// bots that recover via `reconnect_url` reconnect within seconds, so a
+/// subscription disconnected for minutes is abandoned.
+const STALE_SUB_MIN_AGE_SECS: i64 = 300;
+
+/// Deletes abandoned chat-message subscriptions: same type and condition,
+/// status `websocket_disconnected`, disconnected for at least
+/// [`STALE_SUB_MIN_AGE_SECS`].
+///
+/// Twitch counts disconnected-but-not-reaped subscriptions against the cap
+/// of 3 per type+condition, so stale ones left by a dead process block new
+/// subscriptions with HTTP 429. The age threshold protects subscriptions
+/// that are mid-reconnect via `reconnect_url`: they reconnect within
+/// seconds, so only subscriptions disconnected for minutes are touched.
+///
+/// Best-effort: listing or deleting failures are logged and skipped.
+async fn reap_stale_chat_subscriptions(
+    helix: &Arc<tokio::sync::Mutex<HelixClient>>,
+    broadcaster_user_id: &str,
+    bot_user_id: &str,
+) {
+    let Some(listing) = helix.lock().await.list_eventsub_subscriptions().await else {
+        return;
+    };
+    let stale = stale_subscriptions(
+        &listing,
+        "channel.chat.message",
+        broadcaster_user_id,
+        bot_user_id,
+        chrono::Utc::now(),
+    );
+    for (id, connected_at) in stale {
+        if helix.lock().await.delete_eventsub_subscription(&id).await {
+            println!("[INFO] Reaped stale EventSub subscription {id} (connected_at={connected_at})");
+        }
+    }
+}
+
+/// Picks the subscriptions to delete from a `GET /eventsub/subscriptions`
+/// listing: same type and condition, status `websocket_disconnected`, and
+/// `transport.connected_at` older than [`STALE_SUB_MIN_AGE_SECS`] (a missing
+/// timestamp counts as abandoned). Returns `(id, connected_at)` pairs.
+fn stale_subscriptions(
+    listing: &Value,
+    event_type: &str,
+    broadcaster_user_id: &str,
+    bot_user_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<(String, String)> {
+    let min_age = chrono::Duration::seconds(STALE_SUB_MIN_AGE_SECS);
+    listing
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|subs| {
+            subs.iter()
+                .filter_map(|s| {
+                    let same_type_condition = s.get("type").and_then(|t| t.as_str())
+                        == Some(event_type)
+                        && s.get("condition").is_some_and(|c| {
+                            c.get("broadcaster_user_id").and_then(|v| v.as_str())
+                                == Some(broadcaster_user_id)
+                                && c.get("user_id").and_then(|v| v.as_str()) == Some(bot_user_id)
+                        });
+                    if !same_type_condition
+                        || s.get("status").and_then(|v| v.as_str())
+                            != Some("websocket_disconnected")
+                    {
+                        return None;
+                    }
+                    let connected_at_raw = s
+                        .get("transport")
+                        .and_then(|t| t.get("connected_at"))
+                        .and_then(|v| v.as_str());
+                    let abandoned = match connected_at_raw
+                        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                    {
+                        Some(ts) => now.signed_duration_since(ts) >= min_age,
+                        // No timestamp: treat as abandoned.
+                        None => true,
+                    };
+                    if abandoned {
+                        Some((
+                            s.get("id")?.as_str()?.to_string(),
+                            connected_at_raw.unwrap_or("?").to_string(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sub_json(id: &str, status: &str, connected_at: Option<&str>) -> Value {
+        json!({
+            "id": id,
+            "type": "channel.chat.message",
+            "status": status,
+            "condition": {
+                "broadcaster_user_id": "111",
+                "user_id": "222",
+            },
+            "transport": {
+                "method": "websocket",
+                "session_id": "sess",
+                "connected_at": connected_at,
+            },
+        })
+    }
+
+    fn reap(subs: &[Value], now: chrono::DateTime<chrono::Utc>) -> Vec<(String, String)> {
+        stale_subscriptions(
+            &json!({ "data": subs }),
+            "channel.chat.message",
+            "111",
+            "222",
+            now,
+        )
+    }
+
+    fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn reap_removes_old_disconnected_sub() {
+        let old = sub_json("aaa", "websocket_disconnected", Some("2026-12-15T21:00:00Z"));
+        let ids = reap(&[old], at("2026-12-15T22:00:00Z"));
+        assert_eq!(ids, vec![("aaa".to_string(), "2026-12-15T21:00:00Z".to_string())]);
+    }
+
+    #[test]
+    fn reap_keeps_recent_disconnected_sub() {
+        // A bot mid-reconnect via reconnect_url must not lose its sub.
+        let young = sub_json("aaa", "websocket_disconnected", Some("2026-12-15T21:59:00Z"));
+        assert!(reap(&[young], at("2026-12-15T22:00:00Z")).is_empty());
+    }
+
+    #[test]
+    fn reap_keeps_enabled_and_foreign_subs() {
+        let enabled = sub_json("aaa", "enabled", Some("2026-12-15T10:00:00Z"));
+        let mut other_channel = sub_json("bbb", "websocket_disconnected", Some("2026-12-15T10:00:00Z"));
+        other_channel["condition"]["broadcaster_user_id"] = json!("999");
+        let mut other_bot = sub_json("ccc", "websocket_disconnected", Some("2026-12-15T10:00:00Z"));
+        other_bot["condition"]["user_id"] = json!("999");
+        let no_timestamp = sub_json("ddd", "websocket_disconnected", None);
+        let ids = reap(&[enabled, other_channel, other_bot, no_timestamp], at("2026-12-15T22:00:00Z"));
+        // Only the missing-timestamp one is reaped.
+        assert_eq!(ids, vec![("ddd".to_string(), "?".to_string())]);
+    }
 }
