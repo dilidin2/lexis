@@ -52,3 +52,9 @@ pub fn short_term_memory_path() -> PathBuf {
 pub fn memory_md_path() -> PathBuf {
     base_dir().join("MEMORY.md")
 }
+
+/// The EventSub subscription ids this process owns. Persisted so a crash
+/// cannot leave one of Twitch's 3 slots per type+condition occupied.
+pub fn own_subscriptions_path() -> PathBuf {
+    base_dir().join("eventsub_own.json")
+}

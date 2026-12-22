@@ -208,19 +208,21 @@ impl HelixClient {
     }
 
     /// JS `subscribeEventSub` (`src/twitch/helix.ts:163`). Same two-attempt
-    /// 401-retry shape as `send_message`; returns true on any ok status.
+    /// 401-retry shape as `send_message`. Returns the id of the created
+    /// subscription, or `None` on any failure. The caller keeps the id so it
+    /// can free the slot later, and only ever deletes ids it wrote itself.
     pub async fn subscribe_eventsub(
         &mut self,
         event_type: &str,
         event_version: &str,
         condition: Value,
         session_id: &str,
-    ) -> bool {
+    ) -> Option<String> {
         let client_id = match get_twitch_client_id() {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[ERROR] Twitch client id not configured: {e}");
-                return false;
+                return None;
             }
         };
 
@@ -228,7 +230,7 @@ impl HelixClient {
         for attempt in 1..=2 {
             let token = match self.get_valid_token(account).await {
                 Some(t) => t,
-                None => return false,
+                None => return None,
             };
 
             // Body key order matches the TS object literal.
@@ -254,7 +256,7 @@ impl HelixClient {
                 Ok(r) => r,
                 Err(error) => {
                     eprintln!("[ERROR] EventSub subscription request failed: {error}");
-                    return false;
+                    return None;
                 }
             };
 
@@ -264,14 +266,14 @@ impl HelixClient {
                     eprintln!(
                         "[ERROR] EventSub subscription failed: token still invalid after refresh"
                     );
-                    return false;
+                    return None;
                 }
                 eprintln!(
                     "[WARN] EventSub subscription returned 401, refreshing token and retrying..."
                 );
                 if let Err(error) = self.refresh_account(account).await {
                     eprintln!("[ERROR] Token refresh after 401 failed: {error}");
-                    return false;
+                    return None;
                 }
                 continue;
             }
@@ -279,53 +281,34 @@ impl HelixClient {
             if !status.is_success() {
                 let text = response.text().await.unwrap_or_default();
                 eprintln!("[ERROR] EventSub subscription failed: HTTP {status} - {text}");
-                return false;
-            }
-
-            return true;
-        }
-
-        false
-    }
-
-    /// Lists the chat account's EventSub subscriptions
-    /// (`GET /eventsub/subscriptions`). Returns the full response body, or
-    /// `None` on any failure (logged, not propagated: cleanup is best-effort).
-    pub async fn list_eventsub_subscriptions(&mut self) -> Option<Value> {
-        let client_id = match get_twitch_client_id() {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("[ERROR] Twitch client id not configured: {e}");
                 return None;
             }
-        };
-        let token = self.get_valid_token(self.chat_account).await?;
-        let response = match reqwest::Client::new()
-            .get(EVENTSUB_SUBSCRIPTIONS_URL)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Client-Id", &client_id)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(error) => {
-                eprintln!("[ERROR] EventSub subscription list request failed: {error}");
-                return None;
-            }
-        };
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            eprintln!("[ERROR] EventSub subscription list failed: HTTP {status} - {text}");
-            return None;
-        }
-        match response.json::<Value>().await {
-            Ok(v) => Some(v),
-            Err(error) => {
-                eprintln!("[ERROR] EventSub subscription list response is not JSON: {error}");
-                None
+
+            // 202 carries the created subscription. Keep its id: the slot is
+            // freed by deleting exactly this id, never by scanning for
+            // subscriptions that look abandoned.
+            return match response.json::<Value>().await {
+                Ok(body) => match body
+                    .get("data")
+                    .and_then(|d| d.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|s| s.get("id"))
+                    .and_then(|v| v.as_str())
+                {
+                    Some(id) => Some(id.to_string()),
+                    None => {
+                        eprintln!("[ERROR] EventSub subscribe response carries no subscription id");
+                        None
+                    }
+                },
+                Err(error) => {
+                    eprintln!("[ERROR] EventSub subscribe response is not JSON: {error}");
+                    None
+                }
             }
         }
+
+        None
     }
 
     /// Deletes an EventSub subscription (`DELETE /eventsub/subscriptions?id=...`).

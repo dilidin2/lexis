@@ -46,9 +46,10 @@ enum WsAction {
     Keepalive,
     /// The server asked for a reconnect to a specific URL.
     Reconnect(String),
-    /// Subscription failed (e.g. HTTP 429 cap): drop the session and
-    /// reconnect to the default URL after backoff.
-    ReconnectNow,
+    /// The subscribe call failed (typically HTTP 429 "maximum subscriptions
+    /// with type and condition exceeded"): drop the session, back off, and
+    /// retry from the default URL.
+    SubscribeFailed,
 }
 
 /// Why the read loop ended.
@@ -138,16 +139,13 @@ async fn run_ws(
     let mut reconnect_attempts: u64 = 0;
     let mut reconnect_url: Option<String> = None;
 
-    // Startup cleanup: stale subscriptions from a previous process count
-    // against Twitch's cap of 3 per type+condition and block new ones with
-    // HTTP 429 "maximum subscriptions with type and condition exceeded".
-    {
-        let bot_user_id = {
-            let h = helix.lock().await;
-            h.get_bot_user_id()
-        };
-        reap_stale_chat_subscriptions(&helix, &broadcaster_user_id, &bot_user_id).await;
-    }
+    // Startup cleanup: a previous run of this process (crash, kill -9) can
+    // leave its own subscription registered, and that slot counts against
+    // Twitch's cap of 3 per type+condition. Only ids this process wrote are
+    // deleted: scanning for subscriptions that look abandoned deletes the
+    // live feeds of other bots.
+    let mut state = SubscribeState::load();
+    free_owned_subscriptions(&helix, &mut state).await;
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -200,6 +198,7 @@ async fn run_ws(
                     &broadcaster_user_id,
                     &on_message,
                     via_reconnect_url,
+                    &mut state,
                 )
                 .await
             }
@@ -215,12 +214,18 @@ async fn run_ws(
                 continue;
             }
             _ => {
-                // JS `scheduleReconnect()`.
+                // JS `scheduleReconnect()`, extended: a socket that connects
+                // but cannot subscribe must grow its delay too. Resetting the
+                // counter on every successful connect turned a permanent
+                // HTTP 429 into a 1 Hz retry storm.
                 reconnect_attempts += 1;
-                let delay_ms = (1000.0 * 2f64.powi((reconnect_attempts - 1) as i32)).min(30_000.0);
+                let attempt = (reconnect_attempts as u32).max(state.failures);
+                let delay_ms = (1000.0 * 2f64.powi(attempt.saturating_sub(1) as i32))
+                    .min(300_000.0);
                 println!(
                     "[INFO] Reconnecting in {}ms (attempt {})",
-                    delay_ms as u64, reconnect_attempts
+                    delay_ms as u64,
+                    attempt
                 );
                 tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
             }
@@ -238,6 +243,7 @@ async fn read_loop<S>(
     broadcaster_user_id: &str,
     on_message: &Arc<dyn Fn(ChatMessageEvent) + Send + Sync>,
     reconnect_mode: bool,
+    state: &mut SubscribeState,
 ) -> BreakReason
 where
     S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
@@ -269,14 +275,16 @@ where
 
         match item {
             Some(Ok(Message::Text(text))) => {
-                match handle_ws_message(&text, helix, broadcaster_user_id, on_message).await {
+                match handle_ws_message(&text, helix, broadcaster_user_id, on_message, state).await
+                {
                     WsAction::Keepalive => {
                         keepalive_deadline =
                             Some(Instant::now() + Duration::from_millis(KEEPALIVE_TIMEOUT_MS));
                     }
                     WsAction::Reconnect(url) => return BreakReason::ReconnectRequested(url),
-                    // Subscription failed: drop the session, reconnect fresh.
-                    WsAction::ReconnectNow => return BreakReason::Closed,
+                    // Subscription failed: drop the session, the backoff in
+                    // `run_ws` grows with the failure count.
+                    WsAction::SubscribeFailed => return BreakReason::Closed,
                     WsAction::None => {}
                 }
             }
@@ -328,6 +336,7 @@ async fn handle_ws_message(
     helix: &Arc<tokio::sync::Mutex<HelixClient>>,
     broadcaster_user_id: &str,
     on_message: &Arc<dyn Fn(ChatMessageEvent) + Send + Sync>,
+    state: &mut SubscribeState,
 ) -> WsAction {
     let message: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
@@ -372,16 +381,29 @@ async fn handle_ws_message(
                 .subscribe_eventsub("channel.chat.message", "1", condition, &session_id)
                 .await;
 
-            if subscribed {
-                println!("[INFO] Subscribed to channel.chat.message");
-            } else {
-                eprintln!("[ERROR] Failed to subscribe to channel.chat.message");
-                // A failure here (typically HTTP 429 "maximum subscriptions
-                // with type and condition exceeded") means stale disconnected
-                // subscriptions fill the cap. Reap them, then force a fresh
-                // connection so the retry starts from a clean session.
-                reap_stale_chat_subscriptions(helix, broadcaster_user_id, &bot_user_id).await;
-                return WsAction::ReconnectNow;
+            match subscribed {
+                Some(id) => {
+                    println!("[INFO] Subscribed to channel.chat.message");
+                    state.failures = 0;
+                    // A re-subscribe after a dropped socket mints a new id:
+                    // free the superseded one, or every reconnect spends one
+                    // of the 3 slots until this process locks itself out.
+                    let superseded = state.own.replace(id);
+                    for old in superseded {
+                        if helix.lock().await.delete_eventsub_subscription(&old).await {
+                            println!("[INFO] Freed superseded EventSub subscription {old}");
+                        }
+                    }
+                }
+                None => {
+                    eprintln!("[ERROR] Failed to subscribe to channel.chat.message");
+                    // A failure here is usually HTTP 429 "maximum
+                    // subscriptions with type and condition exceeded". The
+                    // slots are held by other processes, so deleting anything
+                    // would cut a healthy peer's feed. Back off and retry.
+                    state.failures = state.failures.saturating_add(1);
+                    return WsAction::SubscribeFailed;
+                }
             }
             // TS: `this.isConnecting = false; this.resetKeepaliveTimeout();`
             WsAction::Keepalive
@@ -505,160 +527,135 @@ async fn handle_notification(
         message_id: message_id.to_string(),
     });
 }
-
-/// A `websocket_disconnected` subscription younger than this is left alone:
-/// bots that recover via `reconnect_url` reconnect within seconds, so a
-/// subscription disconnected for minutes is abandoned.
-const STALE_SUB_MIN_AGE_SECS: i64 = 300;
-
-/// Deletes abandoned chat-message subscriptions: same type and condition,
-/// status `websocket_disconnected`, disconnected for at least
-/// [`STALE_SUB_MIN_AGE_SECS`].
+/// The EventSub subscription ids this process created, persisted so a crash
+/// or a `kill -9` does not leave one of Twitch's 3 slots per type+condition
+/// occupied.
 ///
-/// Twitch counts disconnected-but-not-reaped subscriptions against the cap
-/// of 3 per type+condition, so stale ones left by a dead process block new
-/// subscriptions with HTTP 429. The age threshold protects subscriptions
-/// that are mid-reconnect via `reconnect_url`: they reconnect within
-/// seconds, so only subscriptions disconnected for minutes are touched.
-///
-/// Best-effort: listing or deleting failures are logged and skipped.
-async fn reap_stale_chat_subscriptions(
-    helix: &Arc<tokio::sync::Mutex<HelixClient>>,
-    broadcaster_user_id: &str,
-    bot_user_id: &str,
-) {
-    let Some(listing) = helix.lock().await.list_eventsub_subscriptions().await else {
-        return;
-    };
-    let stale = stale_subscriptions(
-        &listing,
-        "channel.chat.message",
-        broadcaster_user_id,
-        bot_user_id,
-        chrono::Utc::now(),
-    );
-    for (id, connected_at) in stale {
-        if helix.lock().await.delete_eventsub_subscription(&id).await {
-            println!("[INFO] Reaped stale EventSub subscription {id} (connected_at={connected_at})");
+/// Deliberately narrow: only these ids are ever deleted. Listing the
+/// subscriptions and deleting the ones that look abandoned cuts the live
+/// feed of every other bot listening to the same channel.
+#[derive(Default)]
+struct OwnSubscriptions {
+    path: std::path::PathBuf,
+    ids: Vec<String>,
+}
+
+impl OwnSubscriptions {
+    /// Reads the store. A missing or corrupted file means "no ids": the
+    /// worst case is one slot left occupied until the next restart.
+    fn load(path: std::path::PathBuf) -> Self {
+        let ids = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| {
+                Some(
+                    v.get("subscriptionIds")?
+                        .as_array()?
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .unwrap_or_default();
+        Self { path, ids }
+    }
+
+    /// Stores `id` as the current subscription and returns the ids it
+    /// supersedes, which the caller can delete.
+    fn replace(&mut self, id: String) -> Vec<String> {
+        let superseded = std::mem::take(&mut self.ids);
+        self.ids.push(id);
+        self.save();
+        superseded
+    }
+
+    /// Empties the store and returns the ids, for the caller to delete.
+    fn take(&mut self) -> Vec<String> {
+        let ids = std::mem::take(&mut self.ids);
+        self.save();
+        ids
+    }
+
+    fn save(&self) {
+        if let Ok(raw) = serde_json::to_string(&json!({ "subscriptionIds": self.ids })) {
+            let _ = std::fs::write(&self.path, raw);
         }
     }
 }
 
-/// Picks the subscriptions to delete from a `GET /eventsub/subscriptions`
-/// listing: same type and condition, status `websocket_disconnected`, and
-/// `transport.connected_at` older than [`STALE_SUB_MIN_AGE_SECS`] (a missing
-/// timestamp counts as abandoned). Returns `(id, connected_at)` pairs.
-fn stale_subscriptions(
-    listing: &Value,
-    event_type: &str,
-    broadcaster_user_id: &str,
-    bot_user_id: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Vec<(String, String)> {
-    let min_age = chrono::Duration::seconds(STALE_SUB_MIN_AGE_SECS);
-    listing
-        .get("data")
-        .and_then(|d| d.as_array())
-        .map(|subs| {
-            subs.iter()
-                .filter_map(|s| {
-                    let same_type_condition = s.get("type").and_then(|t| t.as_str())
-                        == Some(event_type)
-                        && s.get("condition").is_some_and(|c| {
-                            c.get("broadcaster_user_id").and_then(|v| v.as_str())
-                                == Some(broadcaster_user_id)
-                                && c.get("user_id").and_then(|v| v.as_str()) == Some(bot_user_id)
-                        });
-                    if !same_type_condition
-                        || s.get("status").and_then(|v| v.as_str())
-                            != Some("websocket_disconnected")
-                    {
-                        return None;
-                    }
-                    let connected_at_raw = s
-                        .get("transport")
-                        .and_then(|t| t.get("connected_at"))
-                        .and_then(|v| v.as_str());
-                    let abandoned = match connected_at_raw
-                        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-                    {
-                        Some(ts) => now.signed_duration_since(ts) >= min_age,
-                        // No timestamp: treat as abandoned.
-                        None => true,
-                    };
-                    if abandoned {
-                        Some((
-                            s.get("id")?.as_str()?.to_string(),
-                            connected_at_raw.unwrap_or("?").to_string(),
-                        ))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// Per-connection bookkeeping: the subscription ids this process owns and
+/// the subscribe failure count that drives the reconnect backoff.
+struct SubscribeState {
+    own: OwnSubscriptions,
+    /// Consecutive subscribe failures, reset on a successful subscribe.
+    failures: u32,
+}
+
+impl SubscribeState {
+    fn load() -> Self {
+        Self {
+            own: OwnSubscriptions::load(crate::paths::own_subscriptions_path()),
+            failures: 0,
+        }
+    }
+}
+
+/// Deletes the subscriptions a previous run of this process left behind
+/// (crash, `kill -9`), so their slot is free again. Best-effort: a failure
+/// is logged by the Helix client and skipped.
+async fn free_owned_subscriptions(
+    helix: &Arc<tokio::sync::Mutex<HelixClient>>,
+    state: &mut SubscribeState,
+) {
+    for id in state.own.take() {
+        if helix.lock().await.delete_eventsub_subscription(&id).await {
+            println!("[INFO] Freed EventSub subscription left by a previous run: {id}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sub_json(id: &str, status: &str, connected_at: Option<&str>) -> Value {
-        json!({
-            "id": id,
-            "type": "channel.chat.message",
-            "status": status,
-            "condition": {
-                "broadcaster_user_id": "111",
-                "user_id": "222",
-            },
-            "transport": {
-                "method": "websocket",
-                "session_id": "sess",
-                "connected_at": connected_at,
-            },
-        })
-    }
-
-    fn reap(subs: &[Value], now: chrono::DateTime<chrono::Utc>) -> Vec<(String, String)> {
-        stale_subscriptions(
-            &json!({ "data": subs }),
-            "channel.chat.message",
-            "111",
-            "222",
-            now,
-        )
-    }
-
-    fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc)
+    fn temp_store(name: &str) -> OwnSubscriptions {
+        let path = std::env::temp_dir().join(format!("lexis-own-subs-{name}.json"));
+        let _ = std::fs::remove_file(&path);
+        OwnSubscriptions::load(path)
     }
 
     #[test]
-    fn reap_removes_old_disconnected_sub() {
-        let old = sub_json("aaa", "websocket_disconnected", Some("2026-12-15T21:00:00Z"));
-        let ids = reap(&[old], at("2026-12-15T22:00:00Z"));
-        assert_eq!(ids, vec![("aaa".to_string(), "2026-12-15T21:00:00Z".to_string())]);
+    fn replace_returns_the_superseded_id_and_persists() {
+        let mut store = temp_store("replace");
+        assert!(store.replace("aaa".to_string()).is_empty());
+        assert_eq!(store.replace("bbb".to_string()), vec!["aaa".to_string()]);
+        // A reload sees only the latest id.
+        let reloaded = OwnSubscriptions::load(store.path.clone());
+        assert_eq!(reloaded.ids, vec!["bbb".to_string()]);
+        let _ = std::fs::remove_file(store.path);
     }
 
     #[test]
-    fn reap_keeps_recent_disconnected_sub() {
-        // A bot mid-reconnect via reconnect_url must not lose its sub.
-        let young = sub_json("aaa", "websocket_disconnected", Some("2026-12-15T21:59:00Z"));
-        assert!(reap(&[young], at("2026-12-15T22:00:00Z")).is_empty());
+    fn take_returns_the_current_id_and_empties_the_store() {
+        let mut store = temp_store("take");
+        store.replace("aaa".to_string());
+        store.replace("bbb".to_string());
+        // Only the live id remains: a superseded id is deleted by the caller
+        // of `replace`, it is never accumulated here.
+        assert_eq!(store.take(), vec!["bbb".to_string()]);
+        assert!(OwnSubscriptions::load(store.path.clone()).ids.is_empty());
+        let _ = std::fs::remove_file(store.path);
     }
 
     #[test]
-    fn reap_keeps_enabled_and_foreign_subs() {
-        let enabled = sub_json("aaa", "enabled", Some("2026-12-15T10:00:00Z"));
-        let mut other_channel = sub_json("bbb", "websocket_disconnected", Some("2026-12-15T10:00:00Z"));
-        other_channel["condition"]["broadcaster_user_id"] = json!("999");
-        let mut other_bot = sub_json("ccc", "websocket_disconnected", Some("2026-12-15T10:00:00Z"));
-        other_bot["condition"]["user_id"] = json!("999");
-        let no_timestamp = sub_json("ddd", "websocket_disconnected", None);
-        let ids = reap(&[enabled, other_channel, other_bot, no_timestamp], at("2026-12-15T22:00:00Z"));
-        // Only the missing-timestamp one is reaped.
-        assert_eq!(ids, vec![("ddd".to_string(), "?".to_string())]);
+    fn load_tolerates_a_missing_or_corrupted_file() {
+        let missing = temp_store("missing");
+        assert!(missing.ids.is_empty());
+
+        let path = std::env::temp_dir().join("lexis-own-subs-corrupt.json");
+        std::fs::write(&path, "not json").unwrap();
+        let store = OwnSubscriptions::load(path.clone());
+        assert!(store.ids.is_empty());
+        let _ = std::fs::remove_file(path);
     }
 }
