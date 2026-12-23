@@ -68,6 +68,9 @@ enum BreakReason {
 pub struct EventSubWebSocket {
     broadcaster_user_id: String,
     helix: Arc<tokio::sync::Mutex<HelixClient>>,
+    /// Where the fleet chat gateway listens. A field, not a constant, so a
+    /// test can point it at a stub.
+    gateway_url: String,
     on_message_callback: Option<Arc<dyn Fn(ChatMessageEvent) + Send + Sync>>,
     stop: Arc<AtomicBool>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -81,6 +84,7 @@ impl EventSubWebSocket {
         Self {
             broadcaster_user_id,
             helix,
+            gateway_url: crate::gateway::DEFAULT_URL.to_string(),
             on_message_callback: None,
             stop: Arc::new(AtomicBool::new(false)),
             task: None,
@@ -99,6 +103,9 @@ impl EventSubWebSocket {
     /// task. The TS version is async but returns before the socket opens;
     /// spawning mirrors that. The TS guard (`isConnecting || OPEN`) maps to
     /// "the task is already running".
+    ///
+    /// The task picks its chat source: the fleet gateway when one answers,
+    /// the direct EventSub connection otherwise (ADR-002).
     pub fn connect(&mut self) {
         if self.task.is_some() {
             return;
@@ -106,14 +113,16 @@ impl EventSubWebSocket {
         let stop = Arc::clone(&self.stop);
         let helix = Arc::clone(&self.helix);
         let broadcaster_user_id = self.broadcaster_user_id.clone();
+        let gateway_url = self.gateway_url.clone();
         let on_message = match &self.on_message_callback {
             Some(cb) => Arc::clone(cb),
             None => Arc::new(|_event: ChatMessageEvent| {}),
         };
-        self.task = Some(tokio::spawn(run_ws(
+        self.task = Some(tokio::spawn(run_source(
             stop,
             helix,
             broadcaster_user_id,
+            gateway_url,
             on_message,
         )));
     }
@@ -124,6 +133,157 @@ impl EventSubWebSocket {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.task.take() {
             handle.abort();
+        }
+    }
+}
+
+/// Consecutive `/v1/info` hits required before trusting the gateway.
+const GATEWAY_ADOPT_HITS: usize = 3;
+/// Probe attempts made before giving up on the gateway at startup.
+const GATEWAY_PROBE_ATTEMPTS: usize = 6;
+/// Gateway sessions to retry before settling on the direct connection.
+const GATEWAY_RETRY_SESSIONS: u32 = 2;
+/// Consecutive failed polls that end a gateway session.
+const GATEWAY_POLL_MISSES: u32 = 6;
+/// Delay between polls while the feed is idle.
+const GATEWAY_POLL_INTERVAL: Duration = Duration::from_millis(1000);
+/// Delay between failed probes.
+const GATEWAY_PROBE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Where the chat comes from, and keeping it alive (ADR-002).
+///
+/// The fleet gateway serves every bot from a single EventSub subscription, so
+/// it wins whenever it answers. The direct connection stays as the standalone
+/// path: no Argus, no peers, one subscription, no coordination.
+///
+/// A source is only re-chosen when the active one ends, so a gateway that
+/// blinks does not flap the fleet between two feeds.
+async fn run_source(
+    stop: Arc<AtomicBool>,
+    helix: Arc<tokio::sync::Mutex<HelixClient>>,
+    broadcaster_user_id: String,
+    gateway_url: String,
+    on_message: Arc<dyn Fn(ChatMessageEvent) + Send + Sync>,
+) {
+    let client = reqwest::Client::new();
+    let mut retries = 0u32;
+
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+
+        if retries < GATEWAY_RETRY_SESSIONS && probe_gateway(&client, &gateway_url, &stop).await {
+            println!("[INFO] Chat gateway at {gateway_url} is up, using it instead of our own subscription");
+            // Gateway mode holds no subscription, so an id left behind by an
+            // earlier run of this process only wastes one of Twitch's slots.
+            let mut state = SubscribeState::load();
+            free_owned_subscriptions(&helix, &mut state).await;
+
+            match run_gateway(&client, &gateway_url, &stop, &helix, &broadcaster_user_id, &on_message)
+                .await
+            {
+                SessionEnd::Stopped => return,
+                SessionEnd::Ended => {
+                    retries += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Direct mode. `run_ws` reconnects and backs off on its own and only
+        // returns on shutdown, so this is the terminal branch of the loop.
+        run_ws(stop, helix, broadcaster_user_id, on_message).await;
+        return;
+    }
+}
+
+/// Three hits in a row, or the gateway is not to be trusted yet.
+async fn probe_gateway(client: &reqwest::Client, base: &str, stop: &Arc<AtomicBool>) -> bool {
+    let mut hits = 0usize;
+    for _ in 0..GATEWAY_PROBE_ATTEMPTS {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        if crate::gateway::probe(client, base).await {
+            hits += 1;
+            if hits >= GATEWAY_ADOPT_HITS {
+                return true;
+            }
+        } else {
+            hits = 0;
+        }
+        tokio::time::sleep(GATEWAY_PROBE_INTERVAL).await;
+    }
+    false
+}
+
+/// How a gateway session ended.
+enum SessionEnd {
+    /// Shutdown was requested.
+    Stopped,
+    /// The gateway stopped answering: fall back to the direct connection.
+    Ended,
+}
+
+/// Pulls the feed from the gateway and feeds it through the same validation
+/// and filtering the direct connection uses.
+async fn run_gateway(
+    client: &reqwest::Client,
+    base: &str,
+    stop: &Arc<AtomicBool>,
+    helix: &Arc<tokio::sync::Mutex<HelixClient>>,
+    broadcaster_user_id: &str,
+    on_message: &Arc<dyn Fn(ChatMessageEvent) + Send + Sync>,
+) -> SessionEnd {
+    let mut cursor = 0u64;
+    let mut misses = 0u32;
+
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return SessionEnd::Stopped;
+        }
+
+        let Some(batch) = crate::gateway::poll(client, base, cursor).await else {
+            misses += 1;
+            if misses >= GATEWAY_POLL_MISSES {
+                eprintln!("[WARN] Chat gateway stopped answering, back to our own EventSub subscription");
+                return SessionEnd::Ended;
+            }
+            tokio::time::sleep(GATEWAY_POLL_INTERVAL).await;
+            continue;
+        };
+        misses = 0;
+
+        if batch.dropped {
+            eprintln!(
+                "[WARN] Chat gateway dropped messages while we were away, resuming from cursor {}",
+                batch.cursor
+            );
+        }
+
+        for event in &batch.events {
+            // Rebuild the frame the direct path receives, so one parser and
+            // one set of filters serve both sources.
+            let frame = json!({
+                "metadata": { "subscription_type": "channel.chat.message" },
+                "payload": { "event": event },
+            });
+            handle_notification(
+                &frame,
+                Some(&frame["metadata"]),
+                helix,
+                broadcaster_user_id,
+                on_message,
+            )
+            .await;
+        }
+        cursor = batch.cursor;
+
+        // Drain without waiting while the feed is busy; idle feeds are polled
+        // once a second.
+        if batch.events.is_empty() {
+            tokio::time::sleep(GATEWAY_POLL_INTERVAL).await;
         }
     }
 }
@@ -617,6 +777,193 @@ async fn free_owned_subscriptions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stub gateway: answers `/v1/info` with `fail_first` failures before
+    /// it starts saying yes. Returns the base URL.
+    async fn stub_gateway(fail_first: usize) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(0usize));
+        let counter = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let mut head = vec![0u8; 512];
+                    let _ = socket.read(&mut head).await;
+                    let mut count = counter.lock().await;
+                    *count += 1;
+                    let body = if *count <= fail_first {
+                        "{\"error\":\"not ready\"}".to_string()
+                    } else {
+                        "{\"chatGateway\":true}".to_string()
+                    };
+                    let status = if body.starts_with('{') && body.contains("error") { 503 } else { 200 };
+                    let reply = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn the_gateway_is_adopted_only_after_repeated_agreement() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let client = reqwest::Client::new();
+
+        // Solid from the first probe: adopted.
+        let up = stub_gateway(0).await;
+        assert!(probe_gateway(&client, &up, &stop).await);
+
+        // Two failures then success: the hit counter resets, but the gateway
+        // still recovers inside the attempt budget.
+        let flaky = stub_gateway(2).await;
+        assert!(probe_gateway(&client, &flaky, &stop).await);
+
+        // Never answers: standalone mode.
+        assert!(!probe_gateway(&client, "http://127.0.0.1:1", &stop).await);
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_the_probe_loop() {
+        let stop = Arc::new(AtomicBool::new(false));
+        stop.store(true, Ordering::SeqCst);
+        let base = stub_gateway(0).await;
+        assert!(
+            !probe_gateway(&reqwest::Client::new(), &base, &stop).await,
+            "a shutting-down bot must not adopt anything"
+        );
+    }
+
+    /// Stub gateway that answers `/v1/info` and serves `events` once, then
+    /// empty batches. Returns the base URL.
+    async fn stub_feed(events: Vec<Value>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pending = Arc::new(Mutex::new(events));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let pending = Arc::clone(&pending);
+                tokio::spawn(async move {
+                    let mut head = vec![0u8; 1024];
+                    let _ = socket.read(&mut head).await;
+                    let request = String::from_utf8_lossy(&head).to_lowercase();
+
+                    let body = if request.contains("/v1/info") {
+                        json!({ "chatGateway": true }).to_string()
+                    } else {
+                        let batch: Vec<Value> = pending.lock().await.drain(..).collect();
+                        let count = batch.len() as u64;
+                        json!({
+                            "events": batch.into_iter().enumerate()
+                                .map(|(i, event)| json!({ "seq": i + 1, "event": event }))
+                                .collect::<Vec<_>>(),
+                            "cursor": count,
+                            "dropped": false,
+                        })
+                        .to_string()
+                    };
+
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn tokens(user_id: &str) -> crate::auth::TokenData {
+        crate::auth::TokenData {
+            access_token: "t".into(),
+            refresh_token: "r".into(),
+            user_id: user_id.into(),
+            user_login: user_id.into(),
+            expires_at: 0.0,
+        }
+    }
+
+    /// The gateway path must deliver exactly what the direct path delivers:
+    /// same parsing, same filter on the bot's own messages.
+    #[tokio::test]
+    async fn a_gateway_message_reaches_the_callback() {
+        let base = stub_feed(vec![
+            json!({
+                "broadcaster_user_id": "host",
+                "chatter_user_id": "friend",
+                "chatter_user_login": "friend",
+                "chatter_user_name": "Friend",
+                "message_id": "m1",
+                "message": { "text": "ciao" }
+            }),
+            // The bot talking to itself: filtered out, as on the direct path.
+            json!({
+                "broadcaster_user_id": "host",
+                "chatter_user_id": "bot",
+                "chatter_user_login": "bot",
+                "message_id": "m2",
+                "message": { "text": "me too" }
+            }),
+        ])
+        .await;
+
+        let helix = Arc::new(tokio::sync::Mutex::new(HelixClient::new(
+            tokens("host"),
+            Some(tokens("bot")),
+        )));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        let task_stop = Arc::clone(&stop);
+
+        let on_message: Arc<dyn Fn(ChatMessageEvent) + Send + Sync> =
+            Arc::new(move |event: ChatMessageEvent| {
+                let _ = tx.try_send(event);
+            });
+
+        let callback = Arc::clone(&on_message);
+        let task = tokio::spawn(async move {
+            run_gateway(
+                &reqwest::Client::new(),
+                &base,
+                &task_stop,
+                &helix,
+                "host",
+                &callback,
+            )
+            .await
+        });
+
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the gateway event never arrived")
+            .expect("the callback channel closed");
+        assert_eq!(event.chatter_user_login, "friend");
+        assert_eq!(event.message_text, "ciao");
+        assert_eq!(event.message_id, "m1");
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
 
     fn temp_store(name: &str) -> OwnSubscriptions {
         let path = std::env::temp_dir().join(format!("lexis-own-subs-{name}.json"));

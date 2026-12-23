@@ -11,6 +11,7 @@ pub mod chat_activity;
 pub mod command;
 pub mod config;
 pub mod eventsub;
+pub mod gateway;
 pub mod helix;
 pub mod js;
 pub mod llm;
