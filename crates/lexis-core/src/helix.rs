@@ -305,7 +305,7 @@ impl HelixClient {
                     eprintln!("[ERROR] EventSub subscribe response is not JSON: {error}");
                     None
                 }
-            }
+            };
         }
 
         None

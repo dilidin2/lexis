@@ -180,8 +180,15 @@ async fn run_source(
             let mut state = SubscribeState::load();
             free_owned_subscriptions(&helix, &mut state).await;
 
-            match run_gateway(&client, &gateway_url, &stop, &helix, &broadcaster_user_id, &on_message)
-                .await
+            match run_gateway(
+                &client,
+                &gateway_url,
+                &stop,
+                &helix,
+                &broadcaster_user_id,
+                &on_message,
+            )
+            .await
             {
                 SessionEnd::Stopped => return,
                 SessionEnd::Ended => {
@@ -247,7 +254,9 @@ async fn run_gateway(
         let Some(batch) = crate::gateway::poll(client, base, cursor).await else {
             misses += 1;
             if misses >= GATEWAY_POLL_MISSES {
-                eprintln!("[WARN] Chat gateway stopped answering, back to our own EventSub subscription");
+                eprintln!(
+                    "[WARN] Chat gateway stopped answering, back to our own EventSub subscription"
+                );
                 return SessionEnd::Ended;
             }
             tokio::time::sleep(GATEWAY_POLL_INTERVAL).await;
@@ -380,12 +389,11 @@ async fn run_ws(
                 // HTTP 429 into a 1 Hz retry storm.
                 reconnect_attempts += 1;
                 let attempt = (reconnect_attempts as u32).max(state.failures);
-                let delay_ms = (1000.0 * 2f64.powi(attempt.saturating_sub(1) as i32))
-                    .min(300_000.0);
+                let delay_ms =
+                    (1000.0 * 2f64.powi(attempt.saturating_sub(1) as i32)).min(300_000.0);
                 println!(
                     "[INFO] Reconnecting in {}ms (attempt {})",
-                    delay_ms as u64,
-                    attempt
+                    delay_ms as u64, attempt
                 );
                 tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
             }
@@ -805,7 +813,11 @@ mod tests {
                     } else {
                         "{\"chatGateway\":true}".to_string()
                     };
-                    let status = if body.starts_with('{') && body.contains("error") { 503 } else { 200 };
+                    let status = if body.starts_with('{') && body.contains("error") {
+                        503
+                    } else {
+                        200
+                    };
                     let reply = format!(
                         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
